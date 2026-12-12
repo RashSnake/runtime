@@ -2583,6 +2583,19 @@ void StackTraceInfo::AppendElement(OBJECTREF pThrowable, UINT_PTR currentIP, UIN
         return;
     }
 
+    // Experimental opt-in for business exceptions. Keep first-chance and debugger
+    // notifications in the caller, and leave normal stack unwinding untouched.
+    constexpr HRESULT stacklessExceptionHResult = static_cast<HRESULT>(0xA004FA57u);
+    if (((EXCEPTIONREF)pThrowable)->GetHResult() == stacklessExceptionHResult)
+    {
+#ifndef TARGET_UNIX
+        // Preserve Windows crash diagnostics even when no frames are stored.
+        if (pCf != NULL)
+            SetupWatsonBucket(currentIP, pCf);
+#endif
+        return;
+    }
+
     struct
     {
         StackTraceArrayProtect stackTrace;

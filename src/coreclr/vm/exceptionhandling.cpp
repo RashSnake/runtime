@@ -4407,6 +4407,42 @@ extern "C" CLR_BOOL QCALLTYPE SfiNext(StackFrameIterator* pThis, uint* uExCollid
     GCX_COOP();
     result = SfiNextWorker(pThis, uExCollideClauseIdx, fUnwoundReversePInvoke, pfIsExceptionIntercepted);
 
+#if defined(TARGET_UNIX) && defined(TARGET_AMD64)
+    // After first chance delivery, a marked exception has no managed work on
+    // frames without EH clauses. Batch these frames in the same QCall. Keep the
+    // normal iterator (including profiler and transition callbacks) and bound
+    // the batch so long walks still return to managed code regularly.
+    ThreadExceptionState* state = pThread->GetExceptionState();
+    ExInfo* info = (ExInfo*)state->GetCurrentExceptionTracker();
+    // Keep this marker in sync with StackTraceInfo::AppendElement in excep.cpp.
+    constexpr HRESULT stacklessExceptionHResult = static_cast<HRESULT>(0xA004FA57u);
+    constexpr unsigned maxBatch = 32;
+    for (unsigned i = 0; i < maxBatch && result; i++)
+    {
+        if (info == nullptr || info->m_exception == NULL ||
+            ((EXCEPTIONREF)info->m_exception)->GetHResult() != stacklessExceptionHResult ||
+            *pfIsExceptionIntercepted || fUnwoundReversePInvoke == nullptr || *fUnwoundReversePInvoke ||
+            *uExCollideClauseIdx != 0xffffffff || info->m_passNumber != 1 ||
+            !info->DeliveredFirstChanceNotification() ||
+            state->IsRaisingForeignException() || CORDebuggerAttached() ||
+            pThis->GetFrameState() != StackFrameIterator::SFITER_FRAMELESS_METHOD)
+            break;
+#ifdef PROFILING_SUPPORTED
+        if (CORProfilerPresent())
+            break;
+#endif
+        EH_CLAUSE_ENUMERATOR clauses;
+        if (pThis->m_crawl.GetJitManager()->InitializeEHEnumeration(pThis->m_crawl.GetMethodToken(), &clauses) != 0)
+            break;
+
+        // Preserve the debugger's indicated frame pointer even when unattached.
+        REGDISPLAY* rd = pThis->m_crawl.GetRegisterSet();
+        EEToDebuggerExceptionInterfaceWrapper::FirstChanceManagedException(
+            pThread, rd->ControlPC, GetSpForDiagnosticReporting(rd));
+        result = SfiNextWorker(pThis, uExCollideClauseIdx, fUnwoundReversePInvoke, pfIsExceptionIntercepted);
+    }
+#endif // TARGET_UNIX && TARGET_AMD64
+
     END_QCALL;
 
     return result;
